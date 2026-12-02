@@ -8,9 +8,21 @@ extension String {
 	Makes the string localizable.
 	*/
 	var localized: String {
-		NSLocalizedString(self, bundle: .module, comment: self)
+		NSLocalizedString(self, bundle: holdImgResourceBundle, comment: self)
 	}
 }
+
+
+// HoldImg assembles a signed app manually. SwiftPM's generated accessor
+// searches the app root, where codesign rejects an unsealed resource bundle.
+// Prefer the app's normal Resources location; keep .module for SwiftPM tools.
+private let holdImgResourceBundle: Bundle = {
+    if let url = Bundle.main.url(forResource: "HoldImg_KeyboardShortcuts", withExtension: "bundle"),
+       let bundle = Bundle(url: url) {
+        return bundle
+    }
+    return .module
+}()
 
 
 extension Data {
