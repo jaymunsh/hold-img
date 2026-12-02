@@ -305,7 +305,7 @@ sources remap characters to jamo.
 - To shoot English-UI screenshots: `defaults write com.holdimg.app
   language en`, relaunch, capture, restore `system`.
 
-## Release process (as done for v1.0.0/v1.1.0)
+## Release process (as done for v1.0.0–v1.2.0)
 
 1. Bump `CFBundleShortVersionString` + `CFBundleVersion` in Info.plist.
 2. Update `CHANGELOG.md`, both READMEs, both manuals.

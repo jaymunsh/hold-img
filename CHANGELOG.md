@@ -6,6 +6,8 @@ and linked from the bottom of the in-app Settings window.
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-02
+
 ### Fixes
 
 - Package KeyboardShortcuts localizations in the signed app so Settings works
@@ -161,5 +163,6 @@ First public release.
   re-rendering every vector on each frame
 - Fixed a notification-observer leak on panel close
 
+[1.2.0]: https://github.com/jaymunsh/hold-img/releases/tag/v1.2.0
 [1.1.0]: https://github.com/jaymunsh/hold-img/releases/tag/v1.1.0
 [1.0.0]: https://github.com/jaymunsh/hold-img/releases/tag/v1.0.0
