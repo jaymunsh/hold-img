@@ -6,7 +6,11 @@ import UniformTypeIdentifiers
 /// move, resize, zoom, copy, annotation, and context-menu interactions.
 final class FloatingImageView: NSView {
     var image: NSImage {
-        didSet { invalidateComposite(); needsDisplay = true }
+        didSet {
+            discardDragFile()
+            invalidateComposite()
+            needsDisplay = true
+        }
     }
 
     private enum ResizeZone {
@@ -52,6 +56,11 @@ final class FloatingImageView: NSView {
     private var annotations: [Annotation] = [] {
         didSet { invalidateComposite() }
     }
+    /// Snapshots before each committed change, so ⌘Z also reverts moves,
+    /// text drags and Clear — not just the last-added shape.
+    private var undoHistory: [[Annotation]] = []
+    /// Taken on text-drag mouseDown; recorded only once the text moves.
+    private var textDragSnapshot: [Annotation]?
     private var activeStroke: [CGPoint]?
     /// Shift+drag axis constraint for the highlighter: nil = undecided,
     /// true = horizontal, false = vertical. Locked on first >4pt movement.
@@ -139,15 +148,29 @@ final class FloatingImageView: NSView {
 
     private func rebuildComposite() {
         let size = bounds.size
-        let cached = NSImage(size: size, flipped: false) { rect in
-            self.image.draw(in: rect)
-            for (i, ann) in self.annotations.enumerated()
-            where i != self.moveExcludedIndex {
-                self.drawAnnotation(ann.shape, color: ann.color,
-                                    widthNorm: ann.widthNorm)
-            }
-            return true
+        guard size.width > 0, size.height > 0 else { return }
+        let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1
+        // ponytail: fixed 32MP (~128MB) cache budget; past it, a heavily
+        // zoomed panel's committed annotations render softer. Tile if needed.
+        let scale = min(backing, (32_000_000 / (size.width * size.height)).squareRoot())
+        guard let bitmap = CGContext.rgba(
+            width: max(1, Int((size.width * scale).rounded(.up))),
+            height: max(1, Int((size.height * scale).rounded(.up))),
+            matching: image.cgImageRef) else { return }
+        let context = NSGraphicsContext(cgContext: bitmap, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        bitmap.scaleBy(x: scale, y: scale)
+        image.draw(in: CGRect(origin: .zero, size: size))
+        for (i, ann) in annotations.enumerated() where i != moveExcludedIndex {
+            drawAnnotation(ann.shape, color: ann.color, widthNorm: ann.widthNorm)
         }
+        NSGraphicsContext.restoreGraphicsState()
+        guard let cg = bitmap.makeImage() else { return }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        rep.size = size
+        let cached = NSImage(size: size)
+        cached.addRepresentation(rep)
         compositeCache = cached
         compositeSize = size
     }
@@ -174,11 +197,24 @@ final class FloatingImageView: NSView {
         needsDisplay = true
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        invalidateComposite()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if compositeCache == nil || (compositeSize != bounds.size && !isLiveResizing) {
             rebuildComposite()
         }
-        compositeCache?.draw(in: bounds)
+        if let compositeCache {
+            compositeCache.draw(in: bounds)
+        } else {
+            image.draw(in: bounds)
+            for (i, ann) in annotations.enumerated() where i != moveExcludedIndex {
+                drawAnnotation(ann.shape, color: ann.color, widthNorm: ann.widthNorm)
+            }
+        }
         if let pts = activeStroke {
             let shape: Annotation.Shape =
                 tool == .highlighter ? .highlight(pts) : .freehand(pts)
@@ -393,6 +429,7 @@ final class FloatingImageView: NSView {
             panel?.setImage(baked)
         }
         annotations.removeAll()
+        undoHistory.removeAll()
         activeStroke = nil
         activeShape = nil
         dragAnchor = nil
@@ -421,13 +458,14 @@ final class FloatingImageView: NSView {
                 moveOrigin = nil
                 invalidateComposite()
             }
-        } else {
-            _ = annotations.popLast()
+        } else if let previous = undoHistory.popLast() {
+            annotations = previous
         }
         needsDisplay = true
     }
 
     func clearStrokes() {
+        if !annotations.isEmpty { undoHistory.append(annotations) }
         annotations.removeAll()
         activeStroke = nil
         activeShape = nil
@@ -475,7 +513,10 @@ final class FloatingImageView: NSView {
     }
 
     /// View-space bounds of a shape, used for partial invalidation.
-    private func shapeBounds(_ shape: Annotation.Shape) -> CGRect {
+    /// `widthNorm` defaults to the current tool width; pass an annotation's
+    /// own width — after a zoom its ink is wider than the current pen.
+    private func shapeBounds(_ shape: Annotation.Shape, widthNorm: CGFloat? = nil) -> CGRect {
+        let lw = (widthNorm ?? strokeWidthNorm) * bounds.height
         switch shape {
         case .freehand(let points), .highlight(let points):
             guard let first = points.first else { return .null }
@@ -483,14 +524,14 @@ final class FloatingImageView: NSView {
             for p in points.dropFirst() {
                 r = r.union(CGRect(origin: denormalize(p), size: .zero))
             }
-            return r
+            return r.insetBy(dx: -lw / 2, dy: -lw / 2)
         case .arrow(let a, let b):
             let va = denormalize(a), vb = denormalize(b)
             var r = CGRect(x: min(va.x, vb.x), y: min(va.y, vb.y),
                            width: abs(vb.x - va.x), height: abs(vb.y - va.y))
             // Arrowhead tips stick out past the endpoint box — include them
             // so preview invalidation doesn't leave specks behind.
-            let head = strokeWidthNorm * bounds.height * 5
+            let head = lw * 5
             let angle = atan2(vb.y - va.y, vb.x - va.x)
             for side in [-1.0, 1.0] as [CGFloat] {
                 let a2 = angle + CGFloat.pi + side * (CGFloat.pi / 6)
@@ -498,9 +539,9 @@ final class FloatingImageView: NSView {
                                   y: vb.y + head * sin(a2))
                 r = r.union(CGRect(origin: tip, size: .zero))
             }
-            return r
+            return r.insetBy(dx: -lw / 2, dy: -lw / 2)
         case .rect(let r), .mosaic(let r):
-            return denormalizeRect(r)
+            return denormalizeRect(r).insetBy(dx: -lw / 2, dy: -lw / 2)
         case .text(let s, let p, let fontNorm):
             let font = NSFont.systemFont(ofSize: fontNorm * bounds.height,
                                          weight: .bold)
@@ -648,6 +689,7 @@ final class FloatingImageView: NSView {
         }
         let shape: Annotation.Shape =
             tool == .highlighter ? .highlight(pts) : .freehand(pts)
+        undoHistory.append(annotations)
         annotations.append(Annotation(shape: shape, color: penColor,
                                       widthNorm: currentWidthNorm))
         activeStroke = nil
@@ -671,6 +713,8 @@ final class FloatingImageView: NSView {
         tv.textColor = penColor
         tv.insertionPointColor = penColor
         tv.textContainerInset = NSSize(width: 2, height: 4)
+        // Commit offsets by the inset only; the default 5pt padding would shift text.
+        tv.textContainer?.lineFragmentPadding = 0
         // No auto-wrap: an unbounded container so the box only grows with
         // the text and explicit Shift+Enter newlines.
         tv.textContainer?.widthTracksTextView = false
@@ -713,11 +757,11 @@ final class FloatingImageView: NSView {
                                      weight: .bold)
         tv.textStorage?.addAttribute(.font, value: font,
                                      range: NSRange(location: 0,
-                                                    length: tv.string.count))
+                                                    length: (tv.string as NSString).length))
         tv.typingAttributes[.font] = font
         tv.textStorage?.addAttribute(.foregroundColor, value: penColor,
                                      range: NSRange(location: 0,
-                                                    length: tv.string.count))
+                                                    length: (tv.string as NSString).length))
         tv.typingAttributes[.foregroundColor] = penColor
         sizeTextEditor(tv)
     }
@@ -733,6 +777,7 @@ final class FloatingImageView: NSView {
             let p = CGPoint(
                 x: (field.frame.minX + 2) / max(bounds.width, 1),
                 y: (field.frame.maxY - 4) / max(bounds.height, 1))
+            undoHistory.append(annotations)
             annotations.append(
                 Annotation(shape: .text(text, p, fontNorm: textSizeNorm),
                            color: penColor, widthNorm: strokeWidthNorm))
@@ -753,10 +798,7 @@ final class FloatingImageView: NSView {
               let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return nil }
         let pxW = CGFloat(cg.width), pxH = CGFloat(cg.height)
-        guard let ctx = CGContext(data: nil, width: Int(pxW), height: Int(pxH),
-                                  bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext.rgba(width: Int(pxW), height: Int(pxH), matching: cg)
         else { return nil }
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
         ctx.setLineCap(.round)
@@ -767,8 +809,8 @@ final class FloatingImageView: NSView {
             case .freehand(let points):
                 ctx.setStrokeColor(ann.color.cgColor)
                 ctx.setLineWidth(lw)
-                for (i, raw) in points.enumerated() {
-                    let p = clampNorm(raw)
+                // Unclamped: ink past the edge is clipped, as on screen.
+                for (i, p) in points.enumerated() {
                     let v = CGPoint(x: p.x * pxW, y: p.y * pxH)
                     i == 0 ? ctx.move(to: v) : ctx.addLine(to: v)
                 }
@@ -778,8 +820,8 @@ final class FloatingImageView: NSView {
                 ctx.setStrokeColor(ann.color.withAlphaComponent(highlightAlpha).cgColor)
                 ctx.setLineWidth(lw)
                 ctx.setLineCap(.butt)
-                for (i, raw) in points.enumerated() {
-                    let p = clampNorm(raw)
+                // Unclamped: ink past the edge is clipped, as on screen.
+                for (i, p) in points.enumerated() {
                     let v = CGPoint(x: p.x * pxW, y: p.y * pxH)
                     i == 0 ? ctx.move(to: v) : ctx.addLine(to: v)
                 }
@@ -831,18 +873,16 @@ final class FloatingImageView: NSView {
     /// Downscales then re-scales the rect region so it is baked pixelated.
     private func bakeMosaic(_ ctx: CGContext, source cg: CGImage,
                             rect: CGRect, canvasH: CGFloat) {
-        let factor: CGFloat = 12
+        // Same 12pt blocks as the preview at the current zoom, never finer
+        // than 12px — baking must not make masked content more legible.
+        let factor = max(12, 12 * canvasH / max(bounds.height, 1))
         // CGImage rows are top-down; the context draws bottom-up.
         let cropRect = CGRect(x: rect.minX, y: canvasH - rect.maxY,
                               width: rect.width, height: rect.height)
         guard let crop = cg.cropping(to: cropRect) else { return }
         let w = max(Int(rect.width / factor), 1)
         let h = max(Int(rect.height / factor), 1)
-        guard let small = CGContext(data: nil, width: w, height: h,
-                                    bitsPerComponent: 8, bytesPerRow: 0,
-                                    space: CGColorSpaceCreateDeviceRGB(),
-                                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return }
+        guard let small = CGContext.rgba(width: w, height: h, matching: cg) else { return }
         small.interpolationQuality = .low
         small.draw(crop, in: CGRect(x: 0, y: 0, width: w, height: h))
         guard let sImg = small.makeImage() else { return }
@@ -886,6 +926,7 @@ final class FloatingImageView: NSView {
             case .text:
                 if let idx = hitTestText(at: p) {
                     draggingTextIndex = idx
+                    textDragSnapshot = annotations
                     if case .text(_, let anchor, _) = annotations[idx].shape {
                         let a = denormalize(anchor)
                         textDragOffset = CGSize(width: p.x - a.x,
@@ -899,7 +940,8 @@ final class FloatingImageView: NSView {
                 movingIndex = idx
                 moveExcludedIndex = idx
                 moveOrigin = annotations[idx].shape
-                moveOriginBounds = shapeBounds(annotations[idx].shape)
+                moveOriginBounds = shapeBounds(annotations[idx].shape,
+                                               widthNorm: annotations[idx].widthNorm)
                 moveStart = p
                 activeShape = annotations[idx].shape
                 invalidateComposite()
@@ -935,6 +977,10 @@ final class FloatingImageView: NSView {
                 guard let idx = draggingTextIndex, idx < annotations.count,
                       case .text(let s, _, let fontNorm) = annotations[idx].shape
                 else { return }
+                if let snapshot = textDragSnapshot {
+                    undoHistory.append(snapshot)
+                    textDragSnapshot = nil
+                }
                 var dirty = shapeBounds(annotations[idx].shape)
                 let np = CGPoint(x: p.x - textDragOffset.width,
                                  y: p.y - textDragOffset.height)
@@ -946,7 +992,9 @@ final class FloatingImageView: NSView {
                 guard let idx = movingIndex, idx < annotations.count,
                       let origin = moveOrigin else { return }
                 let dx = p.x - moveStart.x, dy = p.y - moveStart.y
-                var dirty = activeShape.map { shapeBounds($0) } ?? .null
+                var dirty = activeShape.map {
+                    shapeBounds($0, widthNorm: annotations[idx].widthNorm)
+                } ?? .null
                 activeShape = translated(origin, dx: dx, dy: dy)
                 dirty = dirty.union(moveOriginBounds.offsetBy(dx: dx, dy: dy))
                 setNeedsDisplay(dirty.insetBy(dx: -16, dy: -16))
@@ -974,6 +1022,7 @@ final class FloatingImageView: NSView {
             if tool == .move {
                 if let idx = movingIndex, idx < annotations.count,
                    let shape = activeShape {
+                    undoHistory.append(annotations)
                     annotations[idx].shape = shape
                 }
                 movingIndex = nil
@@ -984,6 +1033,7 @@ final class FloatingImageView: NSView {
             } else if tool == .pen || tool == .highlighter {
                 endStroke()
             } else if let shape = activeShape {
+                undoHistory.append(annotations)
                 annotations.append(Annotation(shape: shape, color: penColor,
                                               widthNorm: strokeWidthNorm))
                 activeShape = nil
@@ -991,6 +1041,7 @@ final class FloatingImageView: NSView {
             }
             dragAnchor = nil
             draggingTextIndex = nil
+            textDragSnapshot = nil
             return
         }
         if !didMove, dragZone == .none {
@@ -1050,13 +1101,17 @@ final class FloatingImageView: NSView {
         beginDraggingSession(with: [draggingItem], event: event, source: self)
     }
 
-    /// PNG written to a temp file so the drag offers a real file URL.
+    /// The drag offers a real file URL: the panel's committed backing file
+    /// when it still matches the image (history capture / opened file —
+    /// the drag operation is copy-only), else a PNG encoded on first drag
+    /// (~100ms for a Retina screen, so skipping it removes the hitch).
     private func fileURLForDrag() -> URL? {
+        if let panel, let source = panel.sourceURL, !panel.sourceURLIsPending,
+           FileManager.default.fileExists(atPath: source.path) {
+            return source
+        }
         if let dragFileURL { return dragFileURL }
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:])
-        else { return nil }
+        guard let png = image.pngData() else { return nil }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("holdimg-\(UUID().uuidString).png")
         do {
@@ -1066,6 +1121,12 @@ final class FloatingImageView: NSView {
         } catch {
             return nil
         }
+    }
+
+    private func discardDragFile() {
+        // Drop receivers may read the file URL asynchronously, after the
+        // panel closes or changes. Preserve the original temp-file lifetime.
+        dragFileURL = nil
     }
 
     private func showContextMenu(with event: NSEvent) {
@@ -1098,9 +1159,13 @@ final class FloatingImageView: NSView {
         menu.setSubmenu(opacityMenu, for: opacityItem)
         menu.addItem(.separator())
 
-        menu.addItem(withTitle: L10n.tr("오른쪽으로 회전"), action: #selector(rotateAction), keyEquivalent: "r")
-        menu.addItem(withTitle: L10n.tr("왼쪽으로 회전"), action: #selector(rotateCCWAction), keyEquivalent: "R")
-        menu.addItem(withTitle: L10n.tr("좌우 반전"), action: #selector(flipAction), keyEquivalent: "f")
+        // Rotating under un-baked annotations would misplace them (R/F keys
+        // are blocked in annotate mode for the same reason).
+        if !isPenMode {
+            menu.addItem(withTitle: L10n.tr("오른쪽으로 회전"), action: #selector(rotateAction), keyEquivalent: "r")
+            menu.addItem(withTitle: L10n.tr("왼쪽으로 회전"), action: #selector(rotateCCWAction), keyEquivalent: "R")
+            menu.addItem(withTitle: L10n.tr("좌우 반전"), action: #selector(flipAction), keyEquivalent: "f")
+        }
         menu.addItem(withTitle: L10n.tr("축소/복원"), action: #selector(collapseAction), keyEquivalent: "")
         let closeItem = menu.addItem(withTitle: L10n.tr("닫기"), action: #selector(closeAction), keyEquivalent: "w")
         closeItem.keyEquivalentModifierMask = .command
@@ -1134,11 +1199,7 @@ final class FloatingImageView: NSView {
 
     @objc private func ocrAction() {
         guard let panel else { return }
-        if OCRService.copyText(from: panel.image) {
-            flashCopyFeedback()
-        } else {
-            NSSound.beep()
-        }
+        panel.copyRecognizedText()
     }
 
     @objc private func collapseAction() {
@@ -1325,12 +1386,14 @@ final class FloatingImageView: NSView {
         guard let window, bounds.width > 0, bounds.height > 0 else { return }
         let fracX = viewPoint.x / bounds.width
         let fracY = viewPoint.y / bounds.height
+        // The editor's frame and font don't follow a zoom; commit first.
+        commitTextField()
         let frame = window.frame
-        var newW = frame.width * factor
-        var newH = frame.height * factor
+        // One factor for both axes, so the max size never distorts.
+        let factor = min(factor, maxDimension / max(frame.width, frame.height))
+        let newW = frame.width * factor
+        let newH = frame.height * factor
         if newW < minDimension || newH < minDimension { return }
-        newW = min(newW, maxDimension)
-        newH = min(newH, maxDimension)
         let mouse = NSEvent.mouseLocation
         let origin = CGPoint(x: mouse.x - newW * fracX,
                              y: mouse.y - newH * fracY)

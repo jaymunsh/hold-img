@@ -23,12 +23,17 @@ panel you can move, zoom, resize, annotate, copy, and export.
 ```bash
 make build          # → ./Scripts/build-app.sh release → build/HoldImg.app
 make debug          # debug config
+make verify         # standalone regressions + signed release resource probe
 make run            # build + open
 cp -R build/HoldImg.app /Applications/   # install
 ```
 
 `build-app.sh` runs `swift build`, assembles the `.app` bundle by hand
-(binary + `Resources/Info.plist` + rsync of `Resources/`), then signs it.
+(binary + `Resources/Info.plist` + rsync of `Resources/` + SwiftPM resource
+bundles in `Contents/Resources`), then signs and verifies it. The minimal host
+resource lookup in vendored `Utilities.swift` is intentional: SwiftPM's generated
+app-root lookup conflicts with macOS bundle sealing; retain the `.module`
+fallback for command-line builds.
 
 **Signing matters:** the script prefers a stable dev identity
 `"HoldImg Local Dev"` from `~/.local/share/holdimg-dev/holdimg.keychain-db`
@@ -37,11 +42,14 @@ cp -R build/HoldImg.app /Applications/   # install
 signatures are cdhash-based, so **rebuilding under ad-hoc resets the
 Screen Recording TCC grant every build** — keep the dev keychain intact.
 `CGPreflightScreenCaptureAccess()` is unreliable for self-signed builds;
-`ScreenCaptureService.ensurePermission()` double-checks with a real
-`SCShareableContent` query before prompting the user.
+`ScreenCaptureService.authorizedContent()` checks permission with a real
+`SCShareableContent` query and reuses the result for capture/window lookup.
 
-There is no test target — verification is manual (build, install, exercise
-the feature). Version lives in `Resources/Info.plist`
+There is no XCTest target. `make check` compiles real sources into a standalone
+regression runner using temporary history directories and a separate pasteboard;
+`make check-bundle` builds/signs and probes packaged shortcut resources without
+the developer's build-path fallback. Screen capture, Spaces and external file
+drops still need manual verification. Version lives in `Resources/Info.plist`
 (`CFBundleShortVersionString`, plus `CFBundleVersion` bump).
 
 ## Source map
@@ -84,6 +92,11 @@ Sources/HoldImg/
                               PixelSampler (RGBA readback), NSColor.hexString
     OCRService.swift          Vision VNRecognizeTextRequest (ko-KR + en-US)
 Vendor/KeyboardShortcuts/     upstream package, vendored — don't edit casually
+Tests/RegressionTests.swift   standalone regression runner (`make check`)
+Tests/Fixtures/*+Regression.swift  appended to the matching source file at
+                              test time, so checks can reach private state
+Scripts/test-*.{sh,py}        regression runner + signed-bundle resource probe
+docs/development/stability.md audit log: what was fixed, measured, deferred
 ```
 
 ## Runtime model
@@ -109,11 +122,17 @@ must be deliberate:
 - **Menu thumbnails** come from `CGImageSourceCreateThumbnailAtIndex`
   (~112px), never `NSImage(contentsOf:)` — that decodes the full PNG and
   was the biggest leak (~85MB for 30 history entries). Cache is capped
-  (`countLimit = 60`).
+  (`countLimit = 60`). Decoding runs off-main and **sequentially**
+  (`decodeThumbnails`), because PNG has no subsampled decode and each file
+  briefly holds a full bitmap. Rows show a placeholder until the decode arrives.
+- **Drag export** reuses `sourceURL` when it is committed and still on disk.
+  This is safe because the drag source is copy-only. Otherwise it encodes
+  a temp PNG once per image.
 - **`FloatingPanel.sourceURL`** tracks the on-disk file behind the image
   (history PNG, opened file). `setImage` clears it — a rotated/flipped/
   baked panel no longer matches the file.
 - **`closedStack` stores URLs, not bitmaps**, when a source file exists;
+  pending/failed saves keep an image fallback until history commit completion;
   `reopenLastClosed` reloads from disk and skips entries whose file was
   pruned. Only file-less panels (pasted images, transformed captures)
   retain their `NSImage`.
@@ -126,7 +145,7 @@ must be deliberate:
 ### Capture session
 
 1. Hotkey/menu → `CaptureCoordinator.shared.startRegion/WindowCapture()`.
-2. `ensurePermission` → one `SCShareableContent` fetch (reused for both
+2. `authorizedContent` → one `SCShareableContent` fetch (reused for both
    display frames and the window list — don't fetch twice).
 3. One `CaptureOverlayWindow` per display over the frozen frame
    (level = screenSaver+1, borderless, `canJoinAllSpaces`). Selection is
@@ -177,10 +196,17 @@ enum case, `toolButtons` entry (PanelToolbar), `shapeFrom`, `drawAnnotation`,
 mouse handlers. Exhaustive switches will fail to compile — that's the
 safety net.
 
+### Undo
+
+`undoHistory` holds a snapshot of `annotations` taken before each committed
+change (add, move, text drag, Clear). Any new mutation path must push a
+snapshot first. Text drags record one snapshot, and only once the text has actually moved.
+
 ### Rendering pipeline
 
 - Committed annotations + base image are **composited into
-  `compositeCache`** (an `NSImage` sized to the view). `drawRect` blits
+  `compositeCache`** (a Retina-aware bitmap `NSImage` in the source RGB color space).
+  Never retain a drawing handler that captures the view — it creates a cycle. `drawRect` blits
   the cache, then draws `activeStroke`/`activeShape` live on top.
 - During a resize/zoom gesture (`isLiveResizing`), the stale composite is
   drawn scaled — the cache rebuilds once when the gesture settles
@@ -295,11 +321,16 @@ sources remap characters to jamo.
 
 - Never put new UI on a non-main actor.
 - Keep TCC-friendly signing (see Build section).
-- `panels` array order == z-order; rely on it for topmost checks.
+- `panels` is the registry in presentation order; current hover stacking uses
+  `NSWindow.windowNumbers(options: [])`, including detached bars. Do not use
+  `NSApp.orderedWindows`: it excludes panels and is intended for scripting.
 - Annotation normalized `y` grows **upward** from the bottom edge —
   flipped-context math is easy to get wrong; follow existing helpers.
 - Every annotation commit path must invalidate the composite AND trigger
   `needsDisplay`.
+- Redraw canvases (stitch, rotate/flip, bake, composite) come from
+  `CGContext.rgba(width:height:matching:)`. A `CGColorSpaceCreateDeviceRGB()`
+  canvas clips Display P3 captures.
 - KeyDown handlers: match on `keyCode`, filter `modifierFlags` to
   [.shift,.control,.option,.command] before comparing (arrows carry
   `.function`).

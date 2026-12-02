@@ -21,35 +21,27 @@ private struct SendableBox<T>: @unchecked Sendable {
 final class ScreenCaptureService {
     static let shared = ScreenCaptureService()
 
-    /// Returns true if screen-recording permission is usable.
-    /// CGPreflightScreenCaptureAccess() is unreliable for self-signed/dev builds,
-    /// so when it says no we double-check by asking ScreenCaptureKit for real
-    /// shareable content before bothering the user.
-    @MainActor
-    func ensurePermission() async -> Bool {
-        if CGPreflightScreenCaptureAccess() { return true }
-        // CGPreflightScreenCaptureAccess() can lie for self-signed/dev builds,
-        // so double-check with a real ScreenCaptureKit query.
-        if let content = try? await SCShareableContent.current,
-           !content.displays.isEmpty { return true }
-        CGRequestScreenCaptureAccess()
-        return false
+    /// A real ScreenCaptureKit query both verifies permission for self-signed
+    /// builds and supplies the session's frames/windows with one round-trip.
+    func authorizedContent() async throws -> SCShareableContent? {
+        do {
+            return try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true)
+        } catch {
+            if !CGPreflightScreenCaptureAccess() {
+                CGRequestScreenCaptureAccess()
+                return nil
+            }
+            throw error
+        }
     }
 
-    /// One shareable-content fetch for a capture session — reusing it for
-    /// both display frames and the window list avoids a second round-trip
-    /// and keeps the frozen frames consistent with the detected windows.
-    func shareableContent() async throws -> SCShareableContent {
-        try await SCShareableContent.excludingDesktopWindows(
-            false, onScreenWindowsOnly: true
-        )
-    }
-
-    func captureAllDisplays(from content: SCShareableContent) async throws -> [DisplayFrame] {
+    func captureAllDisplays(from content: SCShareableContent, intersecting rect: CGRect? = nil) async throws -> [DisplayFrame] {
         // NSScreen lookup stays on the main actor; the screenshots run in
         // parallel so multi-display setups don't capture serially.
         let pairs: [(SCDisplay, NSScreen)] = content.displays.compactMap { display in
             guard let screen = NSScreen.forDisplayID(display.displayID) else { return nil }
+            if let rect, !rect.intersects(screen.frame) { return nil }
             return (display, screen)
         }
         return try await withThrowingTaskGroup(of: DisplayFrame.self) { group in

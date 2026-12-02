@@ -133,3 +133,5 @@
 
 /* History menu */
 "기록 폴더 열기" = "Open History Folder";
+
+"이미지를 저장하지 못했습니다" = "Could not save the image";

@@ -1,8 +1,9 @@
 import AppKit
 
 /// Keeps the most recent captures as PNG files on disk so they can be re-floated.
+@MainActor
 final class CaptureHistoryStore {
-    @MainActor static let shared = CaptureHistoryStore()
+    static let shared = CaptureHistoryStore()
 
     struct Entry {
         let url: URL
@@ -11,6 +12,7 @@ final class CaptureHistoryStore {
 
     private let directory: URL
     private let fileManager = FileManager.default
+    private var generation = 0
 
     /// On-disk folder holding the history PNGs — exposed for Finder reveal.
     var directoryURL: URL { directory }
@@ -28,23 +30,44 @@ final class CaptureHistoryStore {
                                          withIntermediateDirectories: true)
     }
 
-    /// Writes the image into history; returns the file URL immediately
-    /// (the PNG encodes asynchronously — callers use it as a cheap on-disk
-    /// backing reference instead of retaining the bitmap).
-    @MainActor @discardableResult
-    func add(_ image: NSImage) -> URL? {
+    /// Returns a prospective URL immediately. Completion runs on main after
+    /// the atomic commit (or failure), so undo-close can release its fallback.
+    @discardableResult
+    func add(_ image: NSImage,
+             completion: (@MainActor (URL, Bool) -> Void)? = nil) -> URL? {
         guard let cg = image.cgImageRef else { return nil }
-        let directory = self.directory
         let name = Self.filenameFormatter.string(from: Date())
             + "-\(UUID().uuidString.prefix(6)).png"
         let url = directory.appendingPathComponent(name)
-        // PNG encoding a Retina frame costs ~100-300ms — too long to spend
-        // on the main thread while the new panel is animating in.
-        Task.detached(priority: .utility) {
-            guard let data = NSBitmapImageRep(cgImage: cg)
-                .representation(using: .png, properties: [:]) else { return }
-            try? data.write(to: url)
-            await MainActor.run { CaptureHistoryStore.shared.prune() }
+        let temporaryURL = directory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        let saveGeneration = generation
+        Task { [weak self] in
+            // Only the tiny rename/commit is on main. Hidden staging files
+            // never appear in menus and clear() can invalidate pending saves.
+            let staged = await Task.detached(priority: .utility) {
+                guard let data = NSBitmapImageRep(cgImage: cg)
+                    .representation(using: .png, properties: [:]) else { return false }
+                do {
+                    try data.write(to: temporaryURL, options: .atomic)
+                    return true
+                } catch {
+                    NSLog("HoldImg history staging failed: %@", error.localizedDescription)
+                    return false
+                }
+            }.value
+            defer { try? FileManager.default.removeItem(at: temporaryURL) }
+            guard let self, staged, self.generation == saveGeneration else {
+                completion?(url, false)
+                return
+            }
+            do {
+                try self.fileManager.moveItem(at: temporaryURL, to: url)
+                self.prune()
+                completion?(url, self.fileManager.fileExists(atPath: url.path))
+            } catch {
+                NSLog("HoldImg history commit failed: %@", error.localizedDescription)
+                completion?(url, false)
+            }
         }
         return url
     }
@@ -77,6 +100,7 @@ final class CaptureHistoryStore {
 
     @MainActor
     func clear() {
+        generation += 1
         for entry in entries() {
             delete(entry.url)
         }

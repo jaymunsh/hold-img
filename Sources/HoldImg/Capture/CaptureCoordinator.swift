@@ -17,7 +17,25 @@ final class CaptureCoordinator {
     /// Last region captured, in global AppKit coordinates. Used for re-capture.
     private(set) var lastCaptureRect: CGRect?
 
-    var isCapturing: Bool { !overlayWindows.isEmpty }
+    private enum State { case idle, preparing, selecting, finishing }
+    private var state: State = .idle
+    private var sessionID: UUID?
+    private var sessionTask: Task<Void, Never>?
+
+    var isCapturing: Bool { state != .idle }
+
+    private func beginSession() -> UUID? {
+        guard !isCapturing else { return nil }
+        let id = UUID()
+        sessionID = id
+        state = .preparing
+        return id
+    }
+
+    private func finishSession(_ id: UUID) {
+        guard sessionID == id else { return }
+        closeOverlays()
+    }
 
     // MARK: - Entry points
 
@@ -34,18 +52,23 @@ final class CaptureCoordinator {
             NSSound.beep()
             return
         }
-        Task {
-            guard await ScreenCaptureService.shared.ensurePermission() else {
-                showPermissionAlert()
-                return
-            }
+        guard let id = beginSession() else { return }
+        sessionTask = Task {
+            defer { finishSession(id) }
             do {
-                let content = try await ScreenCaptureService.shared.shareableContent()
-                let frames = try await ScreenCaptureService.shared.captureAllDisplays(from: content)
+                try Task.checkCancellation()
+                guard let content = try await ScreenCaptureService.shared.authorizedContent() else {
+                    guard !Task.isCancelled else { return }
+                    showPermissionAlert()
+                    return
+                }
+                try Task.checkCancellation()
+                let frames = try await ScreenCaptureService.shared.captureAllDisplays(from: content, intersecting: rect)
+                try Task.checkCancellation()
                 guard let image = Self.stitch(rect: rect, frames: frames) else { return }
                 present(image, inScreenRect: rect)
             } catch {
-                showCaptureError(error)
+                if !Task.isCancelled { showCaptureError(error) }
             }
         }
     }
@@ -61,15 +84,19 @@ final class CaptureCoordinator {
     // MARK: - Session
 
     private func startSession(mode: Mode) {
-        guard !isCapturing else { return }
-        Task {
-            guard await ScreenCaptureService.shared.ensurePermission() else {
-                showPermissionAlert()
-                return
-            }
+        guard let id = beginSession() else { return }
+        sessionTask = Task {
+            defer { if state == .preparing { finishSession(id) } }
             do {
-                let content = try await ScreenCaptureService.shared.shareableContent()
+                try Task.checkCancellation()
+                guard let content = try await ScreenCaptureService.shared.authorizedContent() else {
+                    guard !Task.isCancelled else { return }
+                    showPermissionAlert()
+                    return
+                }
+                try Task.checkCancellation()
                 let frames = try await ScreenCaptureService.shared.captureAllDisplays(from: content)
+                try Task.checkCancellation()
                 guard !frames.isEmpty else {
                     showPermissionAlert()
                     return
@@ -78,9 +105,11 @@ final class CaptureCoordinator {
                 if mode == .window {
                     capturableWindows = ScreenCaptureService.shared.capturableWindows(from: content)
                 }
+                state = .selecting
                 showOverlays(mode: mode)
+                sessionTask = nil
             } catch {
-                showCaptureError(error)
+                if !Task.isCancelled { showCaptureError(error) }
             }
         }
     }
@@ -106,38 +135,55 @@ final class CaptureCoordinator {
     // MARK: - Overlay callbacks
 
     func overlay(_ overlay: CaptureOverlayWindow, didSelect rectInView: CGRect) {
+        guard overlayWindows.contains(where: { $0 === overlay }) else { return }
         let globalRect = rectInView.offsetBy(dx: overlay.screenFrame.origin.x,
                                              dy: overlay.screenFrame.origin.y)
         let frames = frozenFrames
         closeOverlays()
-        guard globalRect.width >= 4, globalRect.height >= 4 else { return }
+        let selectedPixels = ScreenGeometry.pixelRect(forSelection: globalRect,
+            inScreenFrame: overlay.screenFrame, imageSize: overlay.imageSize)
+        guard selectedPixels.width >= 4, selectedPixels.height >= 4 else { return }
         lastCaptureRect = globalRect
         guard let image = Self.stitch(rect: globalRect, frames: frames) else { return }
         present(image, inScreenRect: globalRect)
     }
 
     func overlayDidCancel(_ overlay: CaptureOverlayWindow) {
+        guard overlayWindows.contains(where: { $0 === overlay }) else { return }
         closeOverlays()
     }
 
     func overlay(_ overlay: CaptureOverlayWindow, didPick window: SCWindow) {
-        closeOverlays()
+        guard overlayWindows.contains(where: { $0 === overlay }), let id = sessionID else { return }
+        hideOverlays()
+        state = .finishing
         let appKitFrame = ScreenGeometry.appKitRect(
             fromCG: window.frame,
             primaryScreenHeight: ScreenGeometry.primaryScreenHeight
         )
-        Task {
+        sessionTask = Task {
+            defer { finishSession(id) }
             do {
+                try Task.checkCancellation()
                 let cgImage = try await ScreenCaptureService.shared.captureWindow(window)
+                try Task.checkCancellation()
                 let image = NSImage(cgImage: cgImage, size: appKitFrame.size)
                 present(image, inScreenRect: appKitFrame)
             } catch {
-                showCaptureError(error)
+                if !Task.isCancelled { showCaptureError(error) }
             }
         }
     }
 
     private func closeOverlays() {
+        sessionTask?.cancel()
+        sessionTask = nil
+        sessionID = nil
+        state = .idle
+        hideOverlays()
+    }
+
+    private func hideOverlays() {
         overlayWindows.forEach { $0.orderOut(nil) }
         overlayWindows.removeAll()
         frozenFrames.removeAll()
@@ -147,12 +193,13 @@ final class CaptureCoordinator {
     // MARK: - Output
 
     private func present(_ image: NSImage, inScreenRect rect: CGRect) {
-        // add() returns the history file URL before the async PNG write
-        // lands — the panel keeps it as its on-disk backing so closing the
-        // panel doesn't have to retain the bitmap for undo-close.
-        let url = CaptureHistoryStore.shared.add(image)
+        // Until the asynchronous save commits, undo-close retains a fallback
+        // bitmap. The completion releases it only once the file is usable.
+        let url = CaptureHistoryStore.shared.add(image) { url, succeeded in
+            FloatingWindowManager.shared.historyWriteCompleted(at: url, succeeded: succeeded)
+        }
         FloatingWindowManager.shared.show(image: image, frameInScreen: rect,
-                                          sourceURL: url)
+                                          sourceURL: url, sourceURLIsPending: url != nil)
         if SettingsStore.shared.autoCopyOnCapture {
             ClipboardService.copy(image)
         }
@@ -162,29 +209,32 @@ final class CaptureCoordinator {
     /// stitching across multiple displays if needed. Renders at the highest
     /// pixel scale of the covered displays so the result stays Retina-sharp.
     static func stitch(rect: CGRect, frames: [DisplayFrame]) -> NSImage? {
-        let covered = frames.filter { frame in
-            let i = rect.intersection(frame.screen.frame)
+        stitch(rect: rect, sources: frames.map { ($0.screen.frame, $0.image) })
+    }
+
+    /// Display-independent core of `stitch`; `screenFrame` is global AppKit.
+    static func stitch(rect: CGRect, sources: [(screenFrame: CGRect, image: CGImage)]) -> NSImage? {
+        let covered = sources.filter { frame in
+            let i = rect.intersection(frame.screenFrame)
             return !i.isNull && !i.isEmpty
         }
-        guard !covered.isEmpty else { return nil }
-        let maxScale = covered
-            .map { CGFloat($0.image.width) / max($0.screen.frame.width, 1) }
-            .max() ?? 1
+        func scale(_ frame: (screenFrame: CGRect, image: CGImage)) -> CGFloat {
+            CGFloat(frame.image.width) / max(frame.screenFrame.width, 1)
+        }
+        guard let sharpest = covered.max(by: { scale($0) < scale($1) }) else { return nil }
+        let maxScale = scale(sharpest)
         let pxW = Int((rect.width * maxScale).rounded(.up))
         let pxH = Int((rect.height * maxScale).rounded(.up))
         guard pxW > 0, pxH > 0,
-              let ctx = CGContext(data: nil, width: pxW, height: pxH,
-                                  bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+              let ctx = CGContext.rgba(width: pxW, height: pxH, matching: sharpest.image)
         else { return nil }
         ctx.interpolationQuality = .high
         ctx.scaleBy(x: maxScale, y: maxScale)
         for frame in covered {
-            let intersection = rect.intersection(frame.screen.frame)
+            let intersection = rect.intersection(frame.screenFrame)
             let cropPixels = ScreenGeometry.pixelRect(
                 forSelection: intersection,
-                inScreenFrame: frame.screen.frame,
+                inScreenFrame: frame.screenFrame,
                 imageSize: CGSize(width: frame.image.width, height: frame.image.height)
             )
             guard !cropPixels.isEmpty,

@@ -7,7 +7,11 @@ final class FloatingPanel: NSPanel {
     /// closed-panel stack hold a URL instead of retaining the bitmap.
     /// Cleared by `setImage`, since transforms/annotation bakes diverge
     /// from the file.
-    var sourceURL: URL?
+    var sourceURL: URL? {
+        didSet { if sourceURL == nil { sourceURLIsPending = false } }
+    }
+    /// Only pending history saves need an undo-close bitmap fallback.
+    var sourceURLIsPending = false
     let hoverToolbar = PanelToolbar()
 
     /// Detached child window hosting the annotation toolbar while pen mode
@@ -28,7 +32,11 @@ final class FloatingPanel: NSPanel {
 
     var alwaysOnTop: Bool {
         get { level == .floating }
-        set { level = newValue ? .floating : .normal }
+        set {
+            level = newValue ? .floating : .normal
+            penBarWindow?.level = level
+            sizeBadgeWindow?.level = level
+        }
     }
 
     init(image: NSImage, frameInScreen: CGRect) {
@@ -82,22 +90,25 @@ final class FloatingPanel: NSPanel {
         hoverToolbar.onAction = { [weak self] action in self?.handleToolbar(action) }
     }
 
-    /// True when this panel is the front-most panel under the cursor —
-    /// overlapped panels stay dark instead of all flashing their toolbars
-    /// at once. `panels` is kept in z-order (each new panel orders front).
+    /// Resolve panels and detached chrome together in AppKit's stacking
+    /// order, including level changes and windows reordered by clicks.
     private var isTopmostUnderCursor: Bool {
-        let p = NSEvent.mouseLocation
-        let panels = FloatingWindowManager.shared.panels
-        if panels.contains(where: {
-            $0 !== self &&
-            ($0.penBarWindow?.frame.contains(p) == true ||
-             $0.sizeBadgeWindow?.frame.contains(p) == true)
-        }) {
-            return false  // another panel's detached bar sits on top of us
+        isTopmost(at: NSEvent.mouseLocation)
+    }
+
+    private func isTopmost(at p: CGPoint) -> Bool {
+        var owners: [Int: FloatingPanel] = [:]
+        for panel in FloatingWindowManager.shared.panels {
+            let surfaces: [NSWindow?] = [panel, panel.penBarWindow, panel.sizeBadgeWindow]
+            for case let window? in surfaces
+                where window.isVisible && !window.ignoresMouseEvents && window.frame.contains(p) {
+                owners[window.windowNumber] = panel
+            }
         }
-        guard let top = panels.last(where: { $0.isVisible && $0.frame.contains(p) })
-        else { return true }
-        return top === self
+        // orderedWindows is a scripting API that excludes NSPanel. Window
+        // numbers include panels and child windows in front-to-back order.
+        let top = NSWindow.windowNumbers(options: [])?.lazy.compactMap { owners[$0.intValue] }.first
+        return top == nil || top === self
     }
 
     /// Shows the hover toolbar; when it is wider than the panel it is
@@ -127,9 +138,8 @@ final class FloatingPanel: NSPanel {
                   !view.isPenMode else { return }
             let p = NSEvent.mouseLocation
             let insidePanel = self.frame.insetBy(dx: -12, dy: -12).contains(p)
-                && self.isTopmostUnderCursor
             let pbad = self.penBarWindow?.frame.insetBy(dx: -12, dy: -12)
-            if insidePanel || pbad?.contains(p) == true {
+            if (insidePanel || pbad?.contains(p) == true) && self.isTopmostUnderCursor {
                 return
             }
             self.hoverToolbar.hide()
@@ -284,11 +294,7 @@ final class FloatingPanel: NSPanel {
             aspectLocked.toggle()
             hoverToolbar.setLocked(aspectLocked)
         case .ocr:
-            if OCRService.copyText(from: image) {
-                view.flashCopyFeedback()
-            } else {
-                NSSound.beep()
-            }
+            copyRecognizedText()
         case .tool(let index):
             view.selectTool(index)
             hoverToolbar.setToolIndex(index)
@@ -393,10 +399,7 @@ final class FloatingPanel: NSPanel {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return }
         let w = CGFloat(cg.width), h = CGFloat(cg.height)
-        guard let ctx = CGContext(data: nil, width: Int(h), height: Int(w),
-                                  bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext.rgba(width: Int(h), height: Int(w), matching: cg)
         else { return }
         ctx.translateBy(x: h / 2, y: w / 2)
         ctx.rotate(by: clockwise ? -.pi / 2 : .pi / 2)
@@ -415,10 +418,7 @@ final class FloatingPanel: NSPanel {
         guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
         else { return }
         let w = CGFloat(cg.width), h = CGFloat(cg.height)
-        guard let ctx = CGContext(data: nil, width: Int(w), height: Int(h),
-                                  bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext.rgba(width: Int(w), height: Int(h), matching: cg)
         else { return }
         ctx.translateBy(x: w, y: 0)
         ctx.scaleBy(x: -1, y: 1)
@@ -433,6 +433,16 @@ final class FloatingPanel: NSPanel {
         let transformed = NSImage(size: pointSize)
         transformed.addRepresentation(rep)
         setImage(transformed)
+    }
+
+    func copyRecognizedText() {
+        let snapshot = image
+        Task { [weak self] in
+            let copied = await OCRService.copyText(from: snapshot)
+            guard let self, self.isVisible else { return }
+            if copied { (self.contentView as? FloatingImageView)?.flashCopyFeedback() }
+            else { NSSound.beep() }
+        }
     }
 
     func copyImageToPasteboard() {

@@ -5,6 +5,7 @@ import ScreenCaptureKit
 /// lets the user drag-select a region or click a window.
 final class CaptureOverlayWindow: NSWindow {
     let screenFrame: CGRect
+    let imageSize: CGSize
     private let overlayView: CaptureOverlayView
 
     init(displayFrame: DisplayFrame,
@@ -12,6 +13,7 @@ final class CaptureOverlayWindow: NSWindow {
          windows: [SCWindow],
          coordinator: CaptureCoordinator) {
         screenFrame = displayFrame.screen.frame
+        imageSize = CGSize(width: displayFrame.image.width, height: displayFrame.image.height)
         overlayView = CaptureOverlayView(
             frame: NSRect(origin: .zero, size: displayFrame.screen.frame.size),
             displayFrame: displayFrame,
@@ -192,10 +194,9 @@ final class CaptureOverlayView: NSView {
             hoveredWindowIndex = windowRects.firstIndex { $0.rect.contains(p) }
         }
         invalidateDynamic(oldCursor: oldCursor, oldSelection: oldSelection)
-        if hoveredWindowIndex != oldHover {
-            if let oldHover { setNeedsDisplay(windowRects[oldHover].rect.insetBy(dx: -8, dy: -40)) }
-            if let hoveredWindowIndex { setNeedsDisplay(windowRects[hoveredWindowIndex].rect.insetBy(dx: -8, dy: -40)) }
-        }
+        // The title label sits left of the window (clamped anywhere on screen),
+        // so a hover change repaints fully; it happens once per window crossed.
+        if hoveredWindowIndex != oldHover { needsDisplay = true }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -225,6 +226,11 @@ final class CaptureOverlayView: NSView {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(color.hexString, forType: .string)
                     copiedFlashUntil = Date().addingTimeInterval(0.8)
+                    // Revert the "copied" label even if the mouse stays still.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+                        guard let self, let cursor = self.cursor else { return }
+                        self.setNeedsDisplay(self.loupeZone(around: cursor))
+                    }
                 }
             default:
                 super.keyDown(with: event)
@@ -454,9 +460,10 @@ final class CaptureOverlayView: NSView {
         }
     }
 
-    /// Rect that contains the loupe and its HEX label wherever it is placed.
+    /// Rect that contains the loupe and its HEX label wherever it is placed —
+    /// a left-flipped loupe puts the longer "copied" label ~200pt left.
     private func loupeZone(around p: CGPoint) -> CGRect {
-        CGRect(x: p.x - 145, y: p.y - 190, width: 290, height: 340)
+        CGRect(x: p.x - 260, y: p.y - 190, width: 420, height: 340)
     }
 
     private func setConstraint(_ ratio: CGFloat?, _ size: CGSize?, _ label: String) {
@@ -480,9 +487,11 @@ final class CaptureOverlayView: NSView {
     private func clampedBox(centeredAt p: CGPoint, size: CGSize) -> CGRect {
         let w = min(size.width, bounds.width)
         let h = min(size.height, bounds.height)
+        let sx = imageSize.width / bounds.width, sy = imageSize.height / bounds.height
         let x = min(max(p.x - w / 2, bounds.minX), bounds.maxX - w)
         let y = min(max(p.y - h / 2, bounds.minY), bounds.maxY - h)
-        return CGRect(x: x, y: y, width: w, height: h)
+        return CGRect(x: (x * sx).rounded(.down) / sx,
+                      y: (y * sy).rounded(.down) / sy, width: w, height: h)
     }
 
     private func showSizeInput() {
@@ -509,12 +518,17 @@ final class CaptureOverlayView: NSView {
             .filter { !$0.isEmpty }
             .compactMap(Double.init)
         dismissSizeInput()
-        if nums.count >= 2, nums[0] >= 4, nums[1] >= 4 {
-            setConstraint(nil, CGSize(width: nums[0], height: nums[1]),
-                          "\(Int(nums[0]))×\(Int(nums[1]))")
-            if let cursor {
-                selection = clampedBox(centeredAt: cursor, size: fixedSize!)
-            }
+        if nums.count >= 2,
+           let points = ScreenGeometry.pointSize(
+               forPixelSize: CGSize(width: nums[0], height: nums[1]),
+               screenSize: bounds.size, imageSize: imageSize) {
+            let pxW = Int((points.width * imageSize.width / bounds.width).rounded())
+            let pxH = Int((points.height * imageSize.height / bounds.height).rounded())
+            setConstraint(nil, points, "\(pxW)×\(pxH)")
+            if let cursor { selection = clampedBox(centeredAt: cursor, size: points) }
+            needsDisplay = true
+        } else {
+            NSSound.beep()
         }
     }
 

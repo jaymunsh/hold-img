@@ -23,16 +23,17 @@ final class FloatingWindowManager {
     /// Shows a floating panel occupying `frameInScreen` (global AppKit coords).
     @discardableResult
     func show(image: NSImage, frameInScreen rect: CGRect,
-              sourceURL: URL? = nil) -> FloatingPanel {
+              sourceURL: URL? = nil, sourceURLIsPending: Bool = false) -> FloatingPanel {
         let panel = FloatingPanel(image: image, frameInScreen: rect)
         panel.sourceURL = sourceURL
+        panel.sourceURLIsPending = sourceURLIsPending
         return present(panel)
     }
 
     /// Shows a floating panel near a screen point, centered, scaled down to fit.
     @discardableResult
     func show(image: NSImage, near point: CGPoint,
-              sourceURL: URL? = nil) -> FloatingPanel {
+              sourceURL: URL? = nil, sourceURLIsPending: Bool = false) -> FloatingPanel {
         let size = fittedSize(for: image.size)
         let origin = CGPoint(x: point.x - size.width / 2 + CGFloat(cascadeStep) * 20,
                              y: point.y - size.height / 2 - CGFloat(cascadeStep) * 20)
@@ -40,6 +41,7 @@ final class FloatingWindowManager {
         let panel = FloatingPanel(image: image,
                                   frameInScreen: CGRect(origin: origin, size: size))
         panel.sourceURL = sourceURL
+        panel.sourceURLIsPending = sourceURLIsPending
         return present(panel)
     }
 
@@ -75,16 +77,35 @@ final class FloatingWindowManager {
             let image = last.url.flatMap { NSImage(contentsOf: $0) }
                 ?? last.image
             guard let image else { continue }  // file was pruned/deleted
-            show(image: image, frameInScreen: last.frame, sourceURL: last.url)
+            show(image: image, frameInScreen: last.frame, sourceURL: last.url,
+                 sourceURLIsPending: last.url != nil && last.image != nil)
             return
         }
         NSSound.beep()
     }
 
+    /// Called after the history staging file commits. Pending/failed files
+    /// keep an image fallback; successful saves release that bitmap promptly.
+    func historyWriteCompleted(at url: URL, succeeded: Bool) {
+        for panel in panels where panel.sourceURL == url {
+            panel.sourceURLIsPending = false
+            if !succeeded { panel.sourceURL = nil }
+        }
+        for index in closedStack.indices where closedStack[index].url == url {
+            if succeeded { closedStack[index].image = nil }
+            else { closedStack[index].url = nil }
+        }
+    }
+
     private func present(_ panel: FloatingPanel) -> FloatingPanel {
         // A freshly presented panel resets the parked state — it would be
         // confusing for a new capture to land on a hidden desktop.
-        allHidden = false
+        if allHidden {
+            // A new capture brings the parked panels back as well, so the
+            // menu state continues to describe what is actually visible.
+            panels.forEach { $0.orderFrontRegardless() }
+            allHidden = false
+        }
         panel.orderFrontRegardless()
         panels.append(panel)
         let token = NotificationCenter.default.addObserver(
@@ -97,7 +118,7 @@ final class FloatingWindowManager {
                 guard let self else { return }
                 self.panels.removeAll { $0 === closing }
                 self.closedStack.append((
-                    image: closing.sourceURL == nil ? closing.image : nil,
+                    image: closing.sourceURL == nil || closing.sourceURLIsPending ? closing.image : nil,
                     url: closing.sourceURL,
                     frame: closing.frame))
                 if self.closedStack.count > 10 { self.closedStack.removeFirst() }

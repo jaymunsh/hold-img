@@ -18,6 +18,18 @@ enum ScreenGeometry {
         return rect.integral.intersection(CGRect(origin: .zero, size: imageSize))
     }
 
+    /// Pixel-size input is independent of the display's point scale.
+    /// Oversized boxes remain clipped to this display, as in clampedBox().
+    static func pointSize(forPixelSize pixels: CGSize, screenSize: CGSize,
+                          imageSize: CGSize) -> CGSize? {
+        guard pixels.width.isFinite, pixels.height.isFinite,
+              pixels.width >= 4, pixels.height >= 4,
+              screenSize.width > 0, screenSize.height > 0,
+              imageSize.width > 0, imageSize.height > 0 else { return nil }
+        return CGSize(width: min(pixels.width.rounded(.down), imageSize.width) * screenSize.width / imageSize.width,
+                      height: min(pixels.height.rounded(.down), imageSize.height) * screenSize.height / imageSize.height)
+    }
+
     /// Converts a CG screen rect (top-left origin, e.g. SCWindow.frame) to AppKit global coordinates (y-up).
     static func appKitRect(fromCG rect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
         CGRect(x: rect.minX,
@@ -85,5 +97,22 @@ extension NSColor {
                       Int(round(rgb.redComponent * 255)),
                       Int(round(rgb.greenComponent * 255)),
                       Int(round(rgb.blueComponent * 255)))
+    }
+}
+
+extension CGContext {
+    /// 8-bit RGBA canvas in `source`'s color space, so wide-gamut captures
+    /// (Display P3) are not clipped on redraw. Non-RGB or unsupported
+    /// spaces (grayscale, extended-range) fall back to sRGB.
+    static func rgba(width: Int, height: Int, matching source: CGImage?) -> CGContext? {
+        let spaces = [source?.colorSpace, CGColorSpace(name: CGColorSpace.sRGB)]
+        for case let space? in spaces where space.model == .rgb {
+            if let context = CGContext(data: nil, width: width, height: height,
+                                       bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                return context
+            }
+        }
+        return nil
     }
 }

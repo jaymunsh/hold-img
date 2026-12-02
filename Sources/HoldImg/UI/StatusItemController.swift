@@ -17,6 +17,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         cache.countLimit = 60
         return cache
     }()
+    /// Paths whose thumbnail is being decoded, so reopening the menu
+    /// mid-decode doesn't queue the same files again.
+    private var thumbnailsInFlight: Set<String> = []
+    /// Holds the row height steady until the real thumbnail arrives.
+    private static let thumbnailPlaceholder = NSImage(size: NSSize(width: 44, height: 28))
 
     override init() {
         super.init()
@@ -135,6 +140,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             submenu.addItem(.separator())
             submenu.addItem(openFolder)
         } else {
+            var missing: [URL] = []
             for entry in entries {
                 let menuItem = NSMenuItem(
                     title: Self.entryTitle(for: entry.date),
@@ -143,15 +149,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 )
                 menuItem.target = self
                 menuItem.representedObject = entry.url
-                let key = entry.url.path as NSString
-                if let cached = thumbnailCache.object(forKey: key) {
+                if let cached = thumbnailCache.object(forKey: entry.url.path as NSString) {
                     menuItem.image = cached
-                } else if let image = Self.thumbnail(for: entry.url) {
-                    thumbnailCache.setObject(image, forKey: key)
-                    menuItem.image = image
+                } else {
+                    menuItem.image = Self.thumbnailPlaceholder
+                    missing.append(entry.url)
                 }
                 submenu.addItem(menuItem)
             }
+            loadThumbnails(missing)
             submenu.addItem(.separator())
             submenu.addItem(openFolder)
             let clear = NSMenuItem(title: L10n.tr("기록 전체 삭제"),
@@ -162,19 +168,57 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Decodes a ~112px thumbnail straight from the PNG on disk. Using
-    /// `NSImage(contentsOf:)` + a smaller point size would still decode and
-    /// retain the full-resolution bitmap.
-    private static func thumbnail(for url: URL) -> NSImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
-                  kCGImageSourceCreateThumbnailFromImageAlways: true,
-                  kCGImageSourceThumbnailMaxPixelSize: 112,
-                  kCGImageSourceCreateThumbnailWithTransform: true,
-              ] as CFDictionary) else { return nil }
-        let scale = 28 / CGFloat(max(cg.height, 1))
-        let size = NSSize(width: max(16, CGFloat(cg.width) * scale), height: 28)
-        return NSImage(cgImage: cg, size: size)
+    /// Fills thumbnails in as they decode. Decoding on main blocked the
+    /// first menu open for ~0.5s with 30 Retina captures (PNG has no
+    /// subsampled decode, so each one costs a full ~20ms+ read).
+    private func loadThumbnails(_ urls: [URL]) {
+        let pending = urls.filter { thumbnailsInFlight.insert($0.path).inserted }
+        guard !pending.isEmpty else { return }
+        Self.decodeThumbnails(pending) { [weak self] url, image in
+            self?.thumbnailLoaded(image, for: url)
+        }
+    }
+
+    private func thumbnailLoaded(_ image: NSImage?, for url: URL) {
+        thumbnailsInFlight.remove(url.path)
+        guard let image else { return }  // keep the placeholder; retried next open
+        thumbnailCache.setObject(image, forKey: url.path as NSString)
+        // The menu may have been rebuilt meanwhile — update whatever row
+        // currently shows this file. NSMenu redraws an open menu's items.
+        for item in recentMenuItem?.submenu?.items ?? []
+        where (item.representedObject as? URL) == url {
+            item.image = image
+        }
+    }
+
+    /// Decodes sequentially off-main, newest first, delivering each result
+    /// on main. Sequential on purpose: every PNG decode briefly holds a
+    /// full-resolution bitmap, so parallel decoding multiplies peak memory.
+    static func decodeThumbnails(_ urls: [URL],
+                                 deliver: @escaping @MainActor (URL, NSImage?) -> Void) {
+        Task {
+            for url in urls {
+                let thumbnail = await Task.detached(priority: .userInitiated) {
+                    SendableCGImage(value: thumbnailImage(for: url))
+                }.value.value
+                deliver(url, thumbnail.map { cg in
+                    let scale = 28 / CGFloat(max(cg.height, 1))
+                    return NSImage(cgImage: cg, size: NSSize(
+                        width: max(16, CGFloat(cg.width) * scale), height: 28))
+                })
+            }
+        }
+    }
+
+    /// ~112px decode straight from disk. `NSImage(contentsOf:)` with a
+    /// smaller size would still decode and retain the full bitmap.
+    nonisolated private static func thumbnailImage(for url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 112,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+        ] as CFDictionary)
     }
 
     private static let entryDateFormatter: DateFormatter = {
@@ -261,3 +305,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 }
+
+/// CGImage is immutable; the box only satisfies Sendable checking.
+private struct SendableCGImage: @unchecked Sendable { let value: CGImage? }
