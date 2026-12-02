@@ -378,8 +378,8 @@
       <li><b>Text</b> — an input field appears where you click; <kbd>Return</kbd> commits, <kbd>⇧</kbd><kbd>Return</kbd> adds a line break, <kbd>Esc</kbd> cancels. No auto-wrap — the box grows horizontally; <kbd>⌘</kbd><kbd>+</kbd>/<kbd>−</kbd> adjusts the font size</li>
       <li><b>Move</b> — the hand icon; grab any placed annotation (stroke, arrow, rectangle, mosaic, text) and drag it to a new spot</li>
       <li><b>Colors</b> — red · yellow · green · blue</li>
-      <li><b>Undo</b> — <kbd>⌘</kbd><kbd>Z</kbd> or the undo button removes the last annotation</li>
-      <li><b>Clear all</b> — the trash button removes every annotation</li>
+      <li><b>Undo</b> — <kbd>⌘</kbd><kbd>Z</kbd> or the undo button reverts the last step — adding, moving or repositioning text, and clear-all</li>
+      <li><b>Clear all</b> — the trash button removes every annotation (<kbd>⌘</kbd><kbd>Z</kbd> brings them back)</li>
       <li><b>Done</b> — ✓ bakes annotations into the image at native resolution, so copies and saves include them</li>
       <li><b>Cancel</b> — <kbd>Esc</kbd> or <kbd>P</kbd> discards everything and exits annotation mode</li>
     </ul>
@@ -388,8 +388,11 @@
     <h3>Right-click menu</h3>
     <p>Right-clicking a panel opens a menu covering all of the above (copy · save ·
        OCR · pen · always on top · click-through · opacity presets · rotate/flip ·
-       collapse · close). <b>Dragging</b> while holding the right button turns the
-       panel into a file — drop it on any app or the desktop and it lands as an image.</p>
+       collapse · close). While annotating, rotate/flip are left out so placed
+       annotations stay aligned. <b>Dragging</b> while holding the right button turns the
+       panel into a file — drop it on any app or the desktop and it lands as an image.
+       Captures and opened files are handed over as their original file; images changed
+       by rotating or annotating are exported as a fresh PNG.</p>
     <div class="callout">A click-through panel ignores the mouse entirely. To close
       or move it, first use <b>Disable click-through on all</b> or <b>Close all
       panels</b> from the menu bar menu.</div>

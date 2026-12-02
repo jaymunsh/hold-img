@@ -18,6 +18,8 @@ Capture a region and it instantly appears as an image panel that floats above ev
 
 ## Install
 
+Requires **macOS 15 or later** on Apple silicon.
+
 Download `HoldImg.app.zip` from [Releases](https://github.com/jaymunsh/hold-img/releases), unzip it, and move the app to `/Applications`.
 
 > **First launch**: because the app ships without an Apple Developer Program
@@ -32,11 +34,78 @@ Download `HoldImg.app.zip` from [Releases](https://github.com/jaymunsh/hold-img/
 > it is required for any screenshot tool. Everything is processed locally;
 > no data leaves your Mac.
 
-## Build & Run
+## First Run — Screen Recording Permission
+
+On your first capture attempt macOS asks for Screen Recording permission.
+Click "Open Settings" in the app's prompt, or enable HoldImg under
+System Settings → Privacy & Security → Screen Recording, then capture again.
+(An app restart may be required after changing the permission.)
+
+## Features
+
+- **Region capture** `⌃⌥C` — the screen freezes; drag to select a region → instantly floats (native Retina resolution, Display P3 colors preserved)
+  - Aspect ratio: `1` free · `2` 1:1 · `3` 4:3 · `4` 16:9 · `5` 16:10 — pressing one mid-drag reshapes the selection on the fly
+  - `6` enter a pixel size (e.g. `1920x1080`) → a fixed-size box follows the cursor; click to capture
+- **Window capture** `⌃⌥W` — hover to highlight a window, click to capture
+- **Recapture last region** `⌃⌥R` — instantly reshoot the same region
+- **Paste from clipboard** `⌃⌥V` — float an image already on the clipboard
+- **Hide/show all panels** `⌃⌥H` — tuck every floating panel away and bring them back
+- **Restore closed panel** `⌃⌥Z` — reopen recently closed panels in place (up to 10)
+- Open image files (JPG/PNG…) as floating panels — like a picture frame
+- In the capture overlay, `M` toggles the loupe (off by default) and `C` copies the pixel's HEX color
+- Top hint bar: action chips (M Loupe · C Copy color · Esc Cancel) + ratio chips (`1. Free`–`6. Custom`, current ratio highlighted)
+
+> 📖 For detailed usage with screenshots, see the
+> **[User Guide](https://jaymunsh.github.io/hold-img/manual-en.html)**.
+
+## Floating Panel Controls
+
+| Action | How |
+|---|---|
+| Move | Drag (auto-snaps to screen/other panel edges & centers); arrow keys nudge 1pt, `⇧`+arrows 10pt |
+| Rotate/flip | `R` rotate 90° CW, `⇧R` CCW, `F` flip horizontal — applied to the image itself (not while annotating) |
+| Drag out as file | Right-click drag — drop into Finder/Slack/Mail as an image file (captures and opened files keep their original file) |
+| Resize | Scroll (zoom at cursor) or drag corners/edges — aspect ratio locked by default; `L` or the toolbar 🔒 unlocks it. A dimension badge shows while resizing |
+| Collapse/restore | Double-click — folds into a thumbnail and back |
+| Copy image | Click or `⌘C` |
+| Save | `⌘S` (PNG/JPEG) |
+| Annotate | `P` — enter annotation mode (tools below) |
+| Extract text (OCR) | Toolbar OCR button or right-click menu — Vision recognition → clipboard |
+| Always on top | `T` or right-click menu |
+| Click-through | `G` or right-click menu (mouse passes through the panel) |
+| Opacity | `⌥`+scroll or right-click menu |
+| Close | `⌘W` or `Esc` |
+
+Hovering over a panel reveals a toolbar at the top right — pen · copy ·
+save · OCR · aspect lock · close.
+
+Annotation mode (`P`) offers **pen (freehand) · highlighter (translucent band —
+drag back over a stroke to erase it) · arrow · rectangle · mosaic ·
+text (`⇧Enter` for line breaks, `⌘+`/`⌘-` for size) · move (hand)**,
+four colors, undo (`⌘Z` — also reverts moves and clear-all), and clear-all.
+Mosaic is handy for redacting sensitive info; the move tool drags placed
+annotations to a new spot. Pressing done (✓) bakes annotations into the image at native
+resolution so copies and saves include them. `Esc`/`P` discards and exits.
+
+The menu bar icon provides recent capture history, close-all, click-through
+reset, settings, and a shortcuts cheat sheet. Every shortcut can be
+reassigned in Settings.
+
+## Localization
+
+The UI is available in **Korean and English**. Settings → Language lets you
+pick System Default, 한국어, or English.
+
+## Development
+
+Requires macOS 15+ and the Command Line Tools (Swift 6 toolchain).
+
+### Build & Run
 
 ```bash
 make build   # swift build -c release → assemble + sign build/HoldImg.app
 make run     # build then launch
+make debug   # debug configuration
 ```
 
 The `.app` bundle is produced with SwiftPM + `Scripts/build-app.sh` — no Xcode required.
@@ -72,67 +141,22 @@ printf '%s' '<password>' > keychain-password && chmod 600 keychain-password
 For public releases use an Apple Developer ID certificate + notarization.
 </details>
 
-## First Run — Screen Recording Permission
+### Verification
 
-On your first capture attempt macOS asks for Screen Recording permission.
-Click "Open Settings" in the app's prompt, or enable HoldImg under
-System Settings → Privacy & Security → Screen Recording, then capture again.
-(An app restart may be required after changing the permission.)
+Regression checks run with Command Line Tools and do not require XCTest.
 
-## Features
+```bash
+make check         # memory, rendering, history, clipboard, export and geometry
+make check-bundle  # release build, signing and distributed shortcut resources
+make verify        # both checks
+```
 
-- **Region capture** `⌃⌥C` — the screen freezes; drag to select a region → instantly floats (native Retina 2x resolution)
-  - Aspect ratio: `1` free · `2` 1:1 · `3` 4:3 · `4` 16:9 · `5` 16:10 — pressing one mid-drag reshapes the selection on the fly
-  - `6` enter a pixel size (e.g. `1920x1080`) → a fixed-size box follows the cursor; click to capture
-- **Window capture** `⌃⌥W` — hover to highlight a window, click to capture
-- **Recapture last region** `⌃⌥R` — instantly reshoot the same region
-- **Paste from clipboard** `⌃⌥V` — float an image already on the clipboard
-- **Hide/show all panels** `⌃⌥H` — tuck every floating panel away and bring them back
-- **Restore closed panel** `⌃⌥Z` — reopen recently closed panels in place (up to 10)
-- Open image files (JPG/PNG…) as floating panels — like a picture frame
-- In the capture overlay, `M` toggles the loupe (off by default) and `C` copies the pixel's HEX color
-- Top hint bar: action chips (M Loupe · C Copy color · Esc Cancel) + ratio chips (`1. Free`–`6. Custom`, current ratio highlighted)
+Tests use temporary history directories and a separate pasteboard without screen
+recording permission. Actual screen/window capture, multiple displays, Spaces and
+file drops into other applications still need manual verification.
 
-> 📖 For detailed usage with screenshots, see the
-> **[User Guide](https://jaymunsh.github.io/hold-img/manual-en.html)**.
-
-## Floating Panel Controls
-
-| Action | How |
-|---|---|
-| Move | Drag (auto-snaps to screen/other panel edges & centers); arrow keys nudge 1pt, `⇧`+arrows 10pt |
-| Rotate/flip | `R` rotate 90° CW, `⇧R` CCW, `F` flip horizontal — applied to the image itself |
-| Drag out as file | Right-click drag — drop into Finder/Slack/Mail as an image file |
-| Resize | Scroll (zoom at cursor) or drag corners/edges — aspect ratio locked by default; `L` or the toolbar 🔒 unlocks it. A dimension badge shows while resizing |
-| Collapse/restore | Double-click — folds into a thumbnail and back |
-| Copy image | Click or `⌘C` |
-| Save | `⌘S` (PNG/JPEG) |
-| Annotate | `P` — enter annotation mode (tools below) |
-| Extract text (OCR) | Toolbar OCR button or right-click menu — Vision recognition → clipboard |
-| Always on top | `T` or right-click menu |
-| Click-through | `G` or right-click menu (mouse passes through the panel) |
-| Opacity | `⌥`+scroll or right-click menu |
-| Close | `⌘W` or `Esc` |
-
-Hovering over a panel reveals a toolbar at the top right — pen · copy ·
-save · OCR · aspect lock · close.
-
-Annotation mode (`P`) offers **pen (freehand) · highlighter (translucent band —
-drag back over a stroke to erase it) · arrow · rectangle · mosaic ·
-text (`⇧Enter` for line breaks, `⌘+`/`⌘-` for size) · move (hand)**,
-four colors, undo (`⌘Z`), and clear-all.
-Mosaic is handy for redacting sensitive info; the move tool drags placed
-annotations to a new spot. Pressing done (✓) bakes annotations into the image at native
-resolution so copies and saves include them. `Esc`/`P` discards and exits.
-
-The menu bar icon provides recent capture history, close-all, click-through
-reset, settings, and a shortcuts cheat sheet. Every shortcut can be
-reassigned in Settings.
-
-## Localization
-
-The UI is available in **Korean and English**. Settings → Language lets you
-pick System Default, 한국어, or English.
+Contributors and coding agents should read [AGENTS.md](AGENTS.md) first — it covers
+the annotation coordinate model, rendering cache rules and memory budget.
 
 ## Version History
 
