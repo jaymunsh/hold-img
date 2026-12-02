@@ -307,6 +307,8 @@ sources remap characters to jamo.
 
 ## Release process (as done for v1.0.0–v1.2.0)
 
+Also bump the version badge in the hero of both manuals.
+
 1. Bump `CFBundleShortVersionString` + `CFBundleVersion` in Info.plist.
 2. Update `CHANGELOG.md`, both READMEs, both manuals.
 3. `make build`, verify version, install to /Applications, sanity-test.
